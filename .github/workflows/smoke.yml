@@ -27,5 +27,5 @@ jobs:
       - run: python -B -m unittest discover -s tests -v
       - if: runner.os == 'Linux'
         run: python -B tests/native_smoke.py NativeSmoke.test_go NativeSmoke.test_cargo NativeSmoke.test_composer
-      - if: runner.os == 'macOS'
+      - if: runner.os != 'Windows'
         run: python -B tests/native_smoke.py NativeSmoke.test_swiftpm
