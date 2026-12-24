@@ -8,12 +8,15 @@ import os
 from pathlib import Path
 import re
 import shutil
-import stat
 import subprocess
 import sys
 import time
 
-WINDOWS = os.name == 'nt'
+from dev_env_adapters import (ADAPTERS, APP_DIRS, MANAGERS, NODE_PASS_THROUGH, discover,
+                              javascript_manager, supported_managers)
+from dev_env_native import NativeInstall
+from dev_env_platform import WINDOWS, check_directory, is_link, path_exists, remove_directory, run_command
+
 if WINDOWS:
     import msvcrt
 else:
@@ -21,7 +24,6 @@ else:
 
 
 NODE_DEPENDENCIES = ('dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies')
-APP_DIRS = ('api', 'backend', 'client', 'frontend', 'server', 'web')
 BUCKETS = ('node', 'react', 'nextjs', 'fastify', 'fastify-react', 'fastify-nextjs')
 VENV_BIN = 'Scripts' if WINDOWS else 'bin'
 VENV_PYTHON = 'python.exe' if WINDOWS else 'python'
@@ -40,44 +42,6 @@ def default_root():
 
 def read_json(path):
     return json.loads(path.read_text(encoding='utf-8-sig'))
-
-
-def path_exists(path):
-    return os.path.lexists(path)
-
-
-def is_link(path):
-    if WINDOWS:
-        return bool(path.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
-    return path.is_symlink()
-
-
-def check_directory(base, path):
-    """Check every descendant component without following links."""
-    current = base
-    for part in path.relative_to(base).parts:
-        current /= part
-        if path_exists(current) and (is_link(current) or not current.is_dir()):
-            raise ValueError(f'Expected a regular directory at {current}')
-    return path
-
-
-def remove_directory(base, path):
-    checked = check_directory(base, path)
-    if checked == base:
-        raise ValueError(f'Refusing to remove the parent directory {base}')
-    if checked.is_dir():
-        if WINDOWS:
-            text = str(checked)
-            checked = '\\\\?\\UNC\\' + text[2:] if text.startswith('\\\\') else '\\\\?\\' + text
-        shutil.rmtree(checked)
-
-
-def run_command(command, cwd, env):
-    executable = shutil.which(command[0], path=env.get('PATH'))
-    if not executable:
-        raise ValueError(f'{command[0]} is required. Install it and open a new terminal.')
-    subprocess.run([executable, *command[1:]], cwd=cwd, env=env, check=True)
 
 
 def is_dependency_link(path):
@@ -150,6 +114,7 @@ def declared_workspaces(project, manifest):
 def detect_project(project, external_next):
     python = next((name for name in ('uv.lock', 'requirements.txt', 'pyproject.toml')
                    if (project / name).is_file()), None)
+    native = discover(project, node_manifest)
     root_node = node_manifest(project)
     is_workspace = root_node is not None and (
         root_node.get('workspaces') or (project / 'pnpm-workspace.yaml').is_file()
@@ -159,7 +124,7 @@ def detect_project(project, external_next):
     else:
         directories = [project / name for name in APP_DIRS]
         directories.extend(project.glob('apps/*'))
-        if root_node is not None and (not python or any(root_node.get(key) for key in NODE_DEPENDENCIES)):
+        if root_node is not None and (not (python or native) or any(root_node.get(key) for key in NODE_DEPENDENCIES)):
             directories.insert(0, project)
 
     nodes = []
@@ -169,18 +134,11 @@ def detect_project(project, external_next):
         manifest = node_manifest(directory)
         if manifest is None:
             continue
-        manager, _, version = manifest.get('packageManager', '').partition('@')
-        if not manager:
-            if (directory / 'pnpm-lock.yaml').is_file() or (directory / 'pnpm-workspace.yaml').is_file():
-                manager = 'pnpm'
-            elif (directory / 'yarn.lock').is_file():
-                manager = 'yarn'
-            elif any((directory / name).is_file() for name in ('bun.lock', 'bun.lockb')):
-                manager = 'bun'
-            else:
-                manager = 'npm'
+        manager, version = javascript_manager(directory, manifest)
+        if manager in NODE_PASS_THROUGH:
+            continue
         if manager not in ('npm', 'pnpm'):
-            raise ValueError(f'{directory} uses {manager}. This tool supports npm and pnpm.')
+            raise ValueError(f'{directory} declares {manager}. Run dev-env managers for the supported tools.')
         members = declared_workspaces(project, manifest) if is_workspace else []
         dependencies = {
             package for item in (manifest, *(node_manifest(member) or {} for member in members))
@@ -193,7 +151,7 @@ def detect_project(project, external_next):
             'members': sorted({member.relative_to(project).as_posix() for member in members
                                if member != directory and node_manifest(member) is not None}),
             'manager': manager,
-            'version': version.split('+', 1)[0],
+            'version': version,
             'next': 'next' in dependencies,
             'fastify': 'fastify' in dependencies,
             'react': 'react' in dependencies,
@@ -204,15 +162,55 @@ def detect_project(project, external_next):
     )
     bucket = '-'.join(part for part in ('fastify' if any(node['fastify'] for node in nodes) else '',
                                        frontend) if part) or 'node'
-    if not (python or nodes):
-        raise ValueError(f'No Python or supported JavaScript project detected at {project}.')
-    return {'project': str(project), 'python': python, 'bucket': bucket, 'nodes': nodes}
+    if not (python or nodes or native):
+        raise ValueError(f'No supported dependency manifest detected at {project}. See dev-env managers.')
+    plan = {'project': str(project), 'python': python, 'bucket': bucket, 'nodes': nodes}
+    if native:
+        plan['native'] = native
+    return plan
 
 
 def project_key(project):
     name = re.sub(r'[^a-z0-9-]+', '-', project.name.lower()).strip('-')[:32] or 'project'
     digest = sha256(os.fsencode(os.path.normcase(project))).hexdigest()[:10]
     return f'{name}-{digest}'
+
+
+def retain_install_state(plan, stored):
+    if not stored:
+        return
+    status = ('fingerprint', 'legacy_started', 'native_ready', 'native_started')
+    ignored = {*status, 'native'}
+    if ({k: v for k, v in stored.items() if k not in ignored} != {k: v for k, v in plan.items() if k not in ignored}
+            or any(entry not in plan.get('native', []) for entry in stored.get('native', []))):
+        raise ValueError('Project layout changed. Clean the previous environment before recreating it.')
+    for field in status:
+        if field in stored:
+            plan[field] = stored[field]
+    if 'legacy_started' not in stored and 'native_started' not in stored:
+        plan['legacy_started'] = bool(stored.get('nodes') or stored.get('python'))
+
+
+def select_native(plan, relative, executable, manager, prefer_existing):
+    candidates = [entry for entry in plan.get('native', []) if relative.is_relative_to(Path(entry['directory']))]
+    if manager:
+        candidates = [entry for entry in candidates if entry['manager'] == manager]
+        if not candidates:
+            raise ValueError(f'No {manager} manifest for {relative}. Use --at to select an application folder.')
+    else:
+        matching = [entry for entry in candidates if executable and ADAPTERS[entry['manager']].matches_command(executable)]
+        if matching:
+            candidates = matching
+        elif prefer_existing:
+            return None
+    if not candidates:
+        return None
+    depth = max(len(Path(entry['directory']).parts) for entry in candidates)
+    closest = [entry for entry in candidates if len(Path(entry['directory']).parts) == depth]
+    if len(closest) != 1:
+        choices = ', '.join(entry['manager'] for entry in closest)
+        raise ValueError(f'More than one package manager found at {relative}: {choices}. Use --manager to choose one.')
+    return closest[0]
 
 
 class Environment:
@@ -279,6 +277,15 @@ class Environment:
         if path.is_absolute() or path.drive or '..' in path.parts:
             raise ValueError(f'Invalid project subdirectory {relative}')
         return check_directory(self.project, self.project / path)
+
+    def native_install(self, entry):
+        self.node_directory(entry['directory'])
+        if entry['manager'] not in ADAPTERS:
+            raise ValueError(f"Unknown native package manager {entry['manager']}")
+        return NativeInstall(self.root, self.project, self.key, entry)
+
+    def native_env(self):
+        return self.environment({'python': None})
 
     def environment(self, plan, node=None):
         env = os.environ.copy()
@@ -436,8 +443,15 @@ class Environment:
                     make_dependency_link(modules, target)
             pending.unlink()
 
-    def fingerprint(self, plan):
+    def digest_files(self, paths):
         digest = sha256()
+        for path in sorted(paths, key=lambda file: file.relative_to(self.project).as_posix()):
+            if path.is_file():
+                name = path.relative_to(self.project).as_posix()
+                digest.update(name.encode('utf-8') + b'\0' + sha256(path.read_bytes()).digest())
+        return digest.hexdigest()
+
+    def fingerprint(self, plan):
         inputs = {'requirements.txt', 'pyproject.toml', 'uv.lock', '.python-version'} if plan['python'] else set()
         for node in plan['nodes']:
             for directory in (node['directory'], *node['members']):
@@ -445,11 +459,24 @@ class Environment:
                     'package.json', 'package-lock.json', 'npm-shrinkwrap.json', 'pnpm-lock.yaml',
                     'pnpm-workspace.yaml', '.npmrc', '.node-version', '.nvmrc',
                 ))
-        for name in sorted(inputs):
-            path = self.project / name
-            if path.is_file():
-                digest.update(name.encode('utf-8') + b'\0' + sha256(path.read_bytes()).digest())
-        return digest.hexdigest()
+        return self.digest_files(self.project / name for name in inputs)
+
+    def sync_native(self, plan, entry, force=False, packages=()):
+        install = self.native_install(entry)
+        marker = f"{entry['manager']}:{entry['directory']}"
+        ready = plan.setdefault('native_ready', {})
+        if not (force or packages) and ready.get(marker) == self.digest_files(install.tracked_files()) and install.ready():
+            return
+        install.owned_paths()
+        started = plan.setdefault('native_started', [])
+        if marker not in started:
+            started.append(marker)
+        ready.pop(marker, None)
+        self.save(plan)
+        install.describe()
+        install.install(self.native_env(), packages)
+        ready[marker] = self.digest_files(install.tracked_files())
+        self.save(plan)
 
     def is_ready(self, plan):
         if plan.get('fingerprint') != self.fingerprint(plan):
@@ -478,6 +505,7 @@ class Environment:
             if node['layout'] == 'npm':
                 check_npm_filesystem(paths[0].parent, home)
         plan.pop('fingerprint', None)
+        plan['legacy_started'] = True
         self.save(plan)
         self.python_sync(plan)
         for node in plan['nodes']:
@@ -486,9 +514,19 @@ class Environment:
         self.save(plan)
 
     def clean(self, plan, apply):
-        nodes = [(node, self.check_modules(plan, node)[0]) for node in plan['nodes']]
-        folders = (self.python_home, check_directory(self.root, self.root / plan['bucket'] / self.key))
-        for _, paths in nodes:
+        legacy_started = plan.get('legacy_started', 'native_started' not in plan)
+        nodes = [self.check_modules(plan, node)[0] for node in plan['nodes']] if legacy_started else []
+        started = set(plan.get('native_started', []))
+        installs = [self.native_install(entry) for entry in plan.get('native', [])
+                    if f"{entry['manager']}:{entry['directory']}" in started]
+        for install in installs:
+            install.owned_paths()
+        folders = []
+        if legacy_started and plan['python']:
+            folders.append(self.python_home)
+        if legacy_started and plan['nodes']:
+            folders.append(check_directory(self.root, self.root / plan['bucket'] / self.key))
+        for paths in nodes:
             for path in paths:
                 if not path_exists(path):
                     continue
@@ -503,10 +541,12 @@ class Environment:
                 print(f'Remove {folder}', flush=True)
                 if apply:
                     remove_directory(self.root, folder)
+        for install in installs:
+            install.clean(apply)
         if apply:
             self.state_file.unlink()
 
-    def describe(self, plan):
+    def describe(self, plan, *, include_native=True):
         print(f"Project: {self.project}", flush=True)
         if plan['python']:
             print(f"  Python ({plan['python']}): {self.venv}", flush=True)
@@ -518,6 +558,9 @@ class Environment:
                 'local': self.node_directory(node['directory']) / 'node_modules',
             }[node['layout']]
             print(f"  {plan['bucket']} ({node['manager']}, {node['directory']}): {destination}", flush=True)
+        if include_native:
+            for entry in plan.get('native', []):
+                self.native_install(entry).describe()
 
 
 def main(argv):
@@ -531,6 +574,8 @@ def main(argv):
     parser.add_argument('--root', type=Path, default=Path(os.environ.get('DEV_ENV_ROOT') or default_root()))
     subcommands = parser.add_subparsers(dest='command', required=True)
     subcommands.add_parser('list', help='Show managed projects')
+    inventory = subcommands.add_parser('managers', help='Show supported package managers and storage modes')
+    inventory.add_argument('--json', action='store_true', help='Print capabilities as JSON')
     for name in ('plan', 'sync', 'run', 'add', 'clean'):
         subcommand = subcommands.add_parser(name)
         subcommand.add_argument('project', type=Path, nargs='?', default=Path.cwd())
@@ -539,6 +584,8 @@ def main(argv):
                                     help='Use external dependencies for Next.js when its resolver is configured')
         if name in ('run', 'add'):
             subcommand.add_argument('--at', default='.', help='Directory inside the project (e.g. frontend)')
+        if name in ('sync', 'run', 'add'):
+            subcommand.add_argument('--manager', choices=sorted(ADAPTERS), help='Select a native package-manager adapter')
         if name == 'add':
             subcommand.add_argument('--python', action='store_true', help='Use Python in a mixed-language project')
         if name == 'clean':
@@ -546,6 +593,15 @@ def main(argv):
     args = parser.parse_args(args_only)
     if (args.command in ('run', 'add')) != bool(separator and trailing):
         parser.error('Use -- followed by a command for run or a package for add.')
+    if args.command == 'managers':
+        capabilities = supported_managers()
+        if args.json:
+            print(json.dumps(capabilities, indent=2))
+        else:
+            for capability in capabilities:
+                add = 'yes' if capability['add'] else 'manifest'
+                print(f"{capability['id']:<10} {capability['ecosystem']:<12} {capability['storage']:<12} add: {add}")
+        return
     root = args.root.expanduser().resolve()
     if args.command == 'list':
         for record in sorted(check_directory(root, root / '.projects').glob('*.json')):
@@ -575,16 +631,40 @@ def main(argv):
             node['next'] and node['layout'] != 'local' for node in stored['nodes']
         ))
         plan = detect_project(project, external)
-        if stored and {k: v for k, v in stored.items() if k != 'fingerprint'} != plan:
-            raise ValueError('Project layout changed. Clean the previous environment before recreating it.')
-        if args.command == 'sync' or not stored or not project_env.is_ready(stored):
-            project_env.describe(plan)
-            project_env.sync(plan)
-        if args.command not in ('run', 'add'):
+        retain_install_state(plan, stored)
+        if args.command == 'sync':
+            if not args.manager and (plan['nodes'] or plan['python']):
+                project_env.describe(plan, include_native=False)
+                project_env.sync(plan)
+            entries = [entry for entry in plan.get('native', []) if not args.manager or entry['manager'] == args.manager]
+            if args.manager and not entries:
+                raise ValueError(f'No {args.manager} project detected at {project}.')
+            for entry in entries:
+                project_env.sync_native(plan, entry, force=True)
             return
         cwd = project_env.node_directory(args.at)
+        relative = cwd.relative_to(project)
         node = next((item for item in plan['nodes']
-                     if cwd.relative_to(project).as_posix() in (item['directory'], *item['members'])), None)
+                     if relative.as_posix() in (item['directory'], *item['members'])), None)
+        executable = trailing[0] if args.command == 'run' else None
+        explicit_python = args.command == 'add' and args.python
+        if explicit_python and args.manager:
+            raise ValueError('Choose either --python or --manager for add.')
+        python_command = executable and Path(executable).stem.lower() in ('python', 'python3', 'uv')
+        prefer_existing = bool(node or (plan['python'] and (cwd == project or python_command)))
+        native = None if explicit_python else select_native(plan, relative, executable, args.manager, prefer_existing)
+        if native:
+            if args.command == 'add':
+                project_env.sync_native(plan, native, packages=trailing)
+            else:
+                project_env.sync_native(plan, native)
+                project_env.native_install(native).run(trailing, cwd, project_env.native_env())
+            return
+        if not (plan['nodes'] or plan['python']):
+            raise ValueError('Use --at to select the folder containing a supported project manifest.')
+        if not project_env.is_ready(plan):
+            project_env.describe(plan, include_native=False)
+            project_env.sync(plan)
         env = project_env.environment(plan, node)
         if args.command == 'add':
             if args.python and not plan['python']:

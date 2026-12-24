@@ -10,6 +10,7 @@ import unittest
 
 REPO = Path(__file__).resolve().parents[1]
 SCRIPTS = REPO / 'skills' / 'dev-env' / 'scripts'
+sys.path.insert(0, str(SCRIPTS))
 SPEC = importlib.util.spec_from_file_location('dev_env', SCRIPTS / 'dev_env.py')
 dev_env = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(dev_env)

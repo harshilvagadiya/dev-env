@@ -25,3 +25,7 @@ jobs:
           node-version: '24'
       - run: python -m pip install uv
       - run: python -B -m unittest discover -s tests -v
+      - if: runner.os == 'Linux'
+        run: python -B tests/native_smoke.py NativeSmoke.test_go NativeSmoke.test_cargo NativeSmoke.test_composer
+      - if: runner.os == 'macOS'
+        run: python -B tests/native_smoke.py NativeSmoke.test_swiftpm

@@ -14,6 +14,8 @@ python -B -m unittest discover -s tests -v
 
 Use `python3` if your system exposes Python under that name. The tests create temporary projects and use public package registries. GitHub Actions runs the same suite on Windows, macOS, and Ubuntu.
 
-The canonical CLI is [dev_env.py](skills/dev-env/scripts/dev_env.py). The launchers in the repo and skill both call that implementation. Update the [skill instructions](skills/dev-env/SKILL.md) and [README](README.md) when a command or storage behavior changes.
+With the appropriate SDK installed, run an adapter’s real-tool smoke test directly, for example `python -B tests/native_smoke.py NativeSmoke.test_go`.
+
+The canonical CLI is [dev_env.py](skills/dev-env/scripts/dev_env.py). The launchers in the repo and skill both call that implementation. For package manager changes, see the [adapter architecture](docs/architecture.md) and update the [support matrix](docs/managers.md) and [skill instructions](skills/dev-env/SKILL.md).
 
 In your pull request, describe the user-facing change and the tests you ran. For changes to links, cleanup, or install locations, include the tested OS and how you checked that cleanup only removed managed dependencies.
