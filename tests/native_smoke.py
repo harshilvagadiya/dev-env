@@ -40,6 +40,7 @@ class NativeSmoke(unittest.TestCase):
                    'func main() { fmt.Println(uuid.Nil.String()) }\n')
         # Load the checksums before compiling the fixture, as a project would commit them.
         self.cli('sync', '--manager', 'go')
+        self.assertIn('github.com/google/uuid v1.6.0 h1:', (self.project / 'go.sum').read_text(encoding='utf-8'))
         self.assertIn('00000000-0000-0000-0000-000000000000', self.cli('run', '--', 'go', 'run', '.'))
         build, = (self.storage / 'go').glob('*/build')
         self.assertTrue(any(build.iterdir()))

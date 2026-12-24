@@ -11,7 +11,7 @@ Run `dev-env managers` for the list or `dev-env managers --json` for its machine
 | `bun` | `bun install` | Native layout | Bun cache | Yes |
 | `deno` | `deno install` | Native layout | `DENO_DIR` | Yes |
 | `cargo` | `cargo fetch` | Build target | Cargo home | Yes |
-| `go` | `go mod download` | Go build cache | Go module cache | Yes |
+| `go` | `go mod download all` | Go build cache | Go module cache | Yes |
 | `composer` | `composer install` | Native vendor layout | Composer cache | Yes |
 | `bundler` | `bundle install` | Bundle gems | Bundler cache | Yes |
 | `nuget` | `dotnet restore` | Native MSBuild outputs | NuGet packages and HTTP cache | Yes |

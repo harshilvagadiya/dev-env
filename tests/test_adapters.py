@@ -107,7 +107,7 @@ class AdapterTests(unittest.TestCase):
         with patch('dev_env_native.run_command') as command:
             self.cli('run', str(self.project), '--', 'go', 'run', '.')
         self.assertEqual([list(call.args[0]) for call in command.call_args_list],
-                         [['go', 'mod', 'download'], ['go', 'run', '.']])
+                         [['go', 'mod', 'download', 'all'], ['go', 'run', '.']])
 
     def test_native_cleanup_does_not_delete_unowned_content(self):
         self.write('Cargo.toml', '[package]\nname = "example"')
