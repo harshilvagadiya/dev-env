@@ -1,0 +1,24 @@
+name: Bug report
+description: Report a problem with Dev Env
+body:
+  - type: input
+    id: environment
+    attributes:
+      label: Version and OS
+      description: Include the Dev Env release or commit, the OS, and relevant Python, Node.js, npm, or pnpm versions.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: Include the command and enough detail about the project layout to reproduce the issue.
+    validations:
+      required: true
+  - type: textarea
+    id: behavior
+    attributes:
+      label: Expected and actual behavior
+      description: Include relevant output with private paths and credentials removed.
+    validations:
+      required: true
