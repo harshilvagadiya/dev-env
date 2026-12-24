@@ -1,4 +1,4 @@
-"""Manage disposable Windows development environments outside source repos."""
+"""Manage disposable development environments outside source repos."""
 
 import argparse
 from contextlib import contextmanager
@@ -11,15 +11,31 @@ import shutil
 import stat
 import subprocess
 import sys
+import time
 
-if os.name == 'nt':
+WINDOWS = os.name == 'nt'
+if WINDOWS:
     import msvcrt
+else:
+    import fcntl
 
 
-DEFAULT_ROOT = Path(os.environ.get('LOCALAPPDATA') or Path.home() / 'AppData' / 'Local') / 'DevEnv'
 NODE_DEPENDENCIES = ('dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies')
 APP_DIRS = ('api', 'backend', 'client', 'frontend', 'server', 'web')
 BUCKETS = ('node', 'react', 'nextjs', 'fastify', 'fastify-react', 'fastify-nextjs')
+VENV_BIN = 'Scripts' if WINDOWS else 'bin'
+VENV_PYTHON = 'python.exe' if WINDOWS else 'python'
+
+
+def default_root():
+    if WINDOWS:
+        return Path(os.environ.get('LOCALAPPDATA') or Path.home() / 'AppData' / 'Local') / 'DevEnv'
+    if sys.platform == 'darwin':
+        return Path.home() / 'Library' / 'Application Support' / 'DevEnv'
+    data_home = Path(os.environ.get('XDG_DATA_HOME', ''))
+    if not data_home.is_absolute():
+        data_home = Path.home() / '.local' / 'share'
+    return data_home / 'dev-env'
 
 
 def read_json(path):
@@ -30,16 +46,18 @@ def path_exists(path):
     return os.path.lexists(path)
 
 
-def is_reparse_point(path):
-    return bool(path.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+def is_link(path):
+    if WINDOWS:
+        return bool(path.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+    return path.is_symlink()
 
 
 def check_directory(base, path):
-    """Check every descendant component without following junctions."""
+    """Check every descendant component without following links."""
     current = base
     for part in path.relative_to(base).parts:
         current /= part
-        if path_exists(current) and (is_reparse_point(current) or not current.is_dir()):
+        if path_exists(current) and (is_link(current) or not current.is_dir()):
             raise ValueError(f'Expected a regular directory at {current}')
     return path
 
@@ -49,9 +67,10 @@ def remove_directory(base, path):
     if checked == base:
         raise ValueError(f'Refusing to remove the parent directory {base}')
     if checked.is_dir():
-        text = str(checked)
-        extended = '\\\\?\\UNC\\' + text[2:] if text.startswith('\\\\') else '\\\\?\\' + text
-        shutil.rmtree(extended)
+        if WINDOWS:
+            text = str(checked)
+            checked = '\\\\?\\UNC\\' + text[2:] if text.startswith('\\\\') else '\\\\?\\' + text
+        shutil.rmtree(checked)
 
 
 def run_command(command, cwd, env):
@@ -61,7 +80,21 @@ def run_command(command, cwd, env):
     subprocess.run([executable, *command[1:]], cwd=cwd, env=env, check=True)
 
 
-def make_junction(link, target):
+def is_dependency_link(path):
+    return os.path.isjunction(path) if WINDOWS else path.is_symlink()
+
+
+def remove_dependency_link(path):
+    if WINDOWS:
+        path.rmdir()
+    else:
+        path.unlink()
+
+
+def make_dependency_link(link, target):
+    if not WINDOWS:
+        link.symlink_to(target, target_is_directory=True)
+        return
     env = {**os.environ, 'DEV_ENV_JUNCTION': str(link), 'DEV_ENV_TARGET': str(target)}
     run_command([
         'powershell.exe', '-NoProfile', '-NonInteractive', '-Command',
@@ -70,9 +103,33 @@ def make_junction(link, target):
     ], link.parent, env)
 
 
+def check_npm_filesystem(directory, destination):
+    existing = next(path for path in (destination, *destination.parents) if path.is_dir())
+    if directory.stat().st_dev != existing.stat().st_dev:
+        raise ValueError('External npm installs need the project and storage on the same filesystem. '
+                         'Use --root to select a folder on that filesystem.')
+
+
+def move_dependency_directory(source, target):
+    for attempt in range(7):
+        try:
+            source.rename(target)
+            return
+        except OSError as error:
+            # Windows scanners can briefly hold files open when npm finishes installing.
+            if not WINDOWS or getattr(error, 'winerror', None) not in (5, 32, 33) or attempt == 6:
+                raise
+            time.sleep(0.05 * 2 ** attempt)
+
+
 def node_manifest(directory):
     manifest = directory / 'package.json'
     return read_json(manifest) if manifest.is_file() else None
+
+
+def has_local_npm_dependencies(manifest):
+    return any(spec.startswith(('file:', 'link:'))
+               for key in NODE_DEPENDENCIES for spec in manifest.get(key, {}).values())
 
 
 def declared_workspaces(project, manifest):
@@ -129,6 +186,8 @@ def detect_project(project, external_next):
             package for item in (manifest, *(node_manifest(member) or {} for member in members))
             for key in NODE_DEPENDENCIES for package in item.get(key, {})
         }
+        local_layout = (is_workspace or ('next' in dependencies and not external_next)
+                        or (not WINDOWS and manager == 'npm' and has_local_npm_dependencies(manifest)))
         nodes.append({
             'directory': directory.relative_to(project).as_posix(),
             'members': sorted({member.relative_to(project).as_posix() for member in members
@@ -138,14 +197,13 @@ def detect_project(project, external_next):
             'next': 'next' in dependencies,
             'fastify': 'fastify' in dependencies,
             'react': 'react' in dependencies,
+            'layout': 'local' if local_layout else manager,
         })
     frontend = 'nextjs' if any(node['next'] for node in nodes) else (
         'react' if any(node['react'] for node in nodes) else ''
     )
     bucket = '-'.join(part for part in ('fastify' if any(node['fastify'] for node in nodes) else '',
                                        frontend) if part) or 'node'
-    for node in nodes:
-        node['layout'] = 'local' if is_workspace or (node['next'] and not external_next) else node['manager']
     if not (python or nodes):
         raise ValueError(f'No Python or supported JavaScript project detected at {project}.')
     return {'project': str(project), 'python': python, 'bucket': bucket, 'nodes': nodes}
@@ -173,24 +231,30 @@ class Environment:
     def locked(self):
         self.registry.mkdir(parents=True, exist_ok=True)
         lock = self.registry / f'{self.key}.lock'
-        if path_exists(lock) and is_reparse_point(lock):
+        if path_exists(lock) and is_link(lock):
             raise ValueError(f'Unexpected link at {lock}')
         with lock.open('a+b') as stream:
             stream.seek(0)
             try:
-                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+                if WINDOWS:
+                    msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             except OSError as exc:
                 raise ValueError('This project is already running or being managed in another terminal.') from exc
             try:
                 yield
             finally:
                 stream.seek(0)
-                msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+                if WINDOWS:
+                    msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
 
     def stored_plan(self):
         if not path_exists(self.state_file):
             return None
-        if is_reparse_point(self.state_file):
+        if is_link(self.state_file):
             raise ValueError(f'Unexpected link at {self.state_file}')
         plan = read_json(self.state_file)
         if Path(plan['project']) != self.project or plan['bucket'] not in BUCKETS:
@@ -199,7 +263,7 @@ class Environment:
 
     def save(self, plan):
         temporary = self.state_file.with_suffix('.tmp')
-        if path_exists(temporary) and is_reparse_point(temporary):
+        if path_exists(temporary) and is_link(temporary):
             raise ValueError(f'Unexpected link at {temporary}')
         temporary.write_text(json.dumps(plan, indent=2) + '\n', encoding='utf-8')
         temporary.replace(self.state_file)
@@ -229,7 +293,7 @@ class Environment:
             check_directory(self.root, self.venv)
             env.pop('PYTHONHOME', None)
             env.update(VIRTUAL_ENV=str(self.venv), UV_PROJECT_ENVIRONMENT=str(self.venv))
-            env['PATH'] = str(self.venv / 'Scripts') + os.pathsep + env.get('PATH', '')
+            env['PATH'] = str(self.venv / VENV_BIN) + os.pathsep + env.get('PATH', '')
         env.pop('DEV_ENV_NODE_DEPENDENCIES', None)
         if node and node['layout'] != 'local':
             folder = 'node_modules' if node['layout'] == 'npm' else 'virtual-store'
@@ -250,7 +314,7 @@ class Environment:
         if plan['python'] == 'uv.lock':
             run_command(['uv', 'sync', '--locked'], self.project, env)
             return
-        interpreter = self.venv / 'Scripts' / 'python.exe'
+        interpreter = self.venv / VENV_BIN / VENV_PYTHON
         if not interpreter.is_file():
             run_command(['uv', 'venv', '--seed', str(self.venv)], self.project, env)
         run_command(['uv', 'pip', 'install', '--python', str(interpreter), '-r', plan['python']],
@@ -307,17 +371,17 @@ class Environment:
         home = self.node_home(plan, node)
         target = check_directory(self.root, home / 'node_modules')
         pending = home / '.installing'
-        if path_exists(pending) and (is_reparse_point(pending) or not pending.is_file()):
+        if path_exists(pending) and (is_link(pending) or not pending.is_file()):
             raise ValueError(f'Unexpected install marker at {pending}')
         for modules in paths:
             if not path_exists(modules):
                 continue
-            if is_reparse_point(modules):
-                if node['layout'] == 'npm' and os.path.isjunction(modules) and modules.resolve() == target:
+            if is_link(modules):
+                if node['layout'] == 'npm' and is_dependency_link(modules) and modules.resolve() == target:
                     continue
             elif modules.is_dir():
                 owner = modules / '.dev-env-owner'
-                if owner.is_file() and not is_reparse_point(owner) and owner.read_bytes() == self.key.encode('ascii'):
+                if owner.is_file() and not is_link(owner) and owner.read_bytes() == self.key.encode('ascii'):
                     continue
                 if pending.is_file():
                     continue
@@ -328,6 +392,8 @@ class Environment:
         paths, home, target, pending = self.check_modules(plan, node)
         modules = paths[0]
         cwd = modules.parent
+        if node['layout'] == 'npm':
+            check_npm_filesystem(cwd, home)
         home.mkdir(parents=True, exist_ok=True)
         pending.touch()
         env = self.environment(plan, node)
@@ -345,24 +411,29 @@ class Environment:
                        *selector, *packages]
 
         if node['layout'] == 'npm':
-            if os.path.isjunction(modules):
-                modules.rmdir()
+            if is_dependency_link(modules):
+                remove_dependency_link(modules)
             if target.is_dir():
                 if modules.exists():
                     raise ValueError(f'Both dependency folders exist. Inspect {modules} and {target}.')
-                target.rename(modules)
+                move_dependency_directory(target, modules)
         try:
             run_command(command, cwd, env)
         finally:
             for path in paths:
-                if path.is_dir() and not is_reparse_point(path):
+                if path.is_dir() and not is_link(path):
                     owner = path / '.dev-env-owner'
-                    if path_exists(owner) and (is_reparse_point(owner) or not owner.is_file()):
+                    if path_exists(owner) and (is_link(owner) or not owner.is_file()):
                         raise ValueError(f'Unexpected ownership marker at {owner}')
                     owner.write_text(self.key, encoding='ascii')
-            if node['layout'] == 'npm' and modules.is_dir() and not is_reparse_point(modules):
-                modules.rename(target)
-                make_junction(modules, target)
+            if node['layout'] == 'npm' and modules.is_dir() and not is_link(modules):
+                if not WINDOWS and has_local_npm_dependencies(node_manifest(cwd) or {}):
+                    # npm's relative links to local packages must stay relative to the project.
+                    node['layout'] = 'local'
+                    self.save(plan)
+                else:
+                    move_dependency_directory(modules, target)
+                    make_dependency_link(modules, target)
             pending.unlink()
 
     def fingerprint(self, plan):
@@ -383,7 +454,7 @@ class Environment:
     def is_ready(self, plan):
         if plan.get('fingerprint') != self.fingerprint(plan):
             return False
-        if plan['python'] and not (self.venv / 'Scripts' / 'python.exe').is_file():
+        if plan['python'] and not (self.venv / VENV_BIN / VENV_PYTHON).is_file():
             return False
         for node in plan['nodes']:
             paths, home, target, pending = self.check_modules(plan, node)
@@ -403,9 +474,9 @@ class Environment:
 
     def sync(self, plan):
         for node in plan['nodes']:
-            self.check_modules(plan, node)
-            if node['layout'] == 'npm' and self.project.drive != self.root.drive:
-                raise ValueError('External npm installs need the project and storage on the same Windows drive.')
+            paths, home, _, _ = self.check_modules(plan, node)
+            if node['layout'] == 'npm':
+                check_npm_filesystem(paths[0].parent, home)
         plan.pop('fingerprint', None)
         self.save(plan)
         self.python_sync(plan)
@@ -423,8 +494,8 @@ class Environment:
                     continue
                 print(f'Remove {path}', flush=True)
                 if apply:
-                    if os.path.isjunction(path):
-                        path.rmdir()
+                    if is_dependency_link(path):
+                        remove_dependency_link(path)
                     else:
                         remove_directory(self.project, path)
         for folder in folders:
@@ -450,8 +521,6 @@ class Environment:
 
 
 def main(argv):
-    if os.name != 'nt':
-        raise ValueError('Dev Env requires Windows.')
     if sys.version_info < (3, 12):
         raise ValueError('Python 3.12 or newer is required.')
     args_only, separator, trailing = argv, '', []
@@ -459,7 +528,7 @@ def main(argv):
         split = argv.index('--')
         args_only, separator, trailing = argv[:split], '--', argv[split + 1:]
     parser = argparse.ArgumentParser(prog='dev-env', description=__doc__)
-    parser.add_argument('--root', type=Path, default=Path(os.environ.get('DEV_ENV_ROOT', DEFAULT_ROOT)))
+    parser.add_argument('--root', type=Path, default=Path(os.environ.get('DEV_ENV_ROOT') or default_root()))
     subcommands = parser.add_subparsers(dest='command', required=True)
     subcommands.add_parser('list', help='Show managed projects')
     for name in ('plan', 'sync', 'run', 'add', 'clean'):
@@ -480,7 +549,7 @@ def main(argv):
     root = args.root.expanduser().resolve()
     if args.command == 'list':
         for record in sorted(check_directory(root, root / '.projects').glob('*.json')):
-            if not is_reparse_point(record):
+            if not is_link(record):
                 plan = read_json(record)
                 Environment(root, Path(plan['project'])).describe(plan)
         return

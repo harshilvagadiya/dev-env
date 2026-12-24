@@ -1,0 +1,2 @@
+#!/bin/sh
+exec python3 "$(dirname "$0")/skills/dev-env/scripts/dev_env.py" "$@"
